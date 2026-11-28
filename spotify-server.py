@@ -1733,6 +1733,7 @@ try {
 </div>
 
 <div id="nowplaying">
+  <div id="playbackNotice" role="status" hidden></div>
   <div class="main-row">
     <img id="npCover" class="cover" style="display:none">
     <img id="npLogo" src="/spotify-api/icon-v2.svg" alt="Spotify">
@@ -1757,7 +1758,7 @@ try {
   </div>
 </div>
 
-<script src="https://sdk.scdn.co/spotify-player.js"></script>
+<script defer src="https://sdk.scdn.co/spotify-player.js" onerror="playbackNoticeText('Spotify player could not load. Reload this page to retry.')"></script>
 <script>
 function getClientId() {
   let id = localStorage.getItem('spotify_client_id');
@@ -1877,6 +1878,13 @@ let playerStateTimer = null;
 let sdkTrackUri = null;   // last track this device's SDK reported, to spot a track change
 let sdkPos = null;   // this device's own last player state: {uri, position, duration, paused, at}
 
+let needsAudioActivation = true;
+function playbackNoticeText(message) {
+  const notice = document.getElementById('playbackNotice');
+  notice.textContent = message;
+  notice.hidden = !message;
+}
+
 function initSDK() {
   window.onSpotifyWebPlaybackSDKReady = () => {
     const player = new Spotify.Player({
@@ -1901,15 +1909,22 @@ function initSDK() {
       const cur = st && st.track_window && st.track_window.current_track;
       deviceVerifiedAt = Date.now();   // the SDK connection is evidently alive
       sdkPos = cur ? {uri: cur.uri, position: st.position, duration: st.duration, paused: st.paused, at: Date.now()} : null;
+      if (cur && !st.paused) playbackNoticeText('');
       if (cur) mediaTrackUri = cur.uri;
       sdkTrackUri = cur ? cur.uri : null;
       updateMediaPosition();
       clearTimeout(playerStateTimer);
       playerStateTimer = setTimeout(pollNowPlaying, 300);
     });
-    player.addListener('initialization_error', ({message}) => console.error('spotify init error', message));
-    player.addListener('authentication_error', ({message}) => console.error('spotify auth error', message));
-    player.addListener('account_error', ({message}) => console.error('spotify account error (Premium required)', message));
+    for (const event of ['initialization_error', 'authentication_error', 'account_error', 'playback_error']) {
+      player.addListener(event, ({message}) => {
+        playbackNoticeText('Spotify (' + event + '): ' + message);
+      });
+    }
+    player.addListener('autoplay_failed', () => {
+      needsAudioActivation = true;
+      playbackNoticeText('Chrome blocked playback. Click a track’s Play button to enable audio.');
+    });
   };
 }
 
@@ -1931,14 +1946,23 @@ function waitForPlayerObject(timeoutMs) {
 // since that wait technically happens outside the original gesture.
 async function ensureAudioUnlocked() {
   unlockLockAudio();   // synchronously, while this is still the click's gesture
-  if (sdkConnectTriggered) return;
   if (!sdkPlayerReady) await waitForPlayerObject(5000);
-  if (!state.player || sdkConnectTriggered) return;
-  sdkConnectTriggered = true;
-  if (typeof state.player.activateElement === 'function') {
-    try { state.player.activateElement(); } catch (e) {}
+  if (!state.player) return;
+  if (needsAudioActivation && typeof state.player.activateElement === 'function') {
+    needsAudioActivation = false;
+    try {
+      Promise.resolve(state.player.activateElement()).catch(() => { needsAudioActivation = true; });
+    } catch (e) { needsAudioActivation = true; }
   }
-  state.player.connect();
+  if (!sdkConnectTriggered) {
+    sdkConnectTriggered = true;
+    state.player.connect().then(ok => {
+      if (!ok) sdkConnectTriggered = false;
+    }).catch(err => {
+      sdkConnectTriggered = false;
+      playbackNoticeText('Spotify connection failed: ' + err.message);
+    });
+  }
 }
 
 function waitForDeviceReady(timeoutMs) {
@@ -2034,7 +2058,10 @@ async function ensureDevice() {
   for (let attempt = 0; attempt < 4; attempt++) {
     await refreshDevices();
     const active = state.devices.find(d => d.is_active) || state.devices[0];
-    if (active) return active.id;
+    if (active) {
+      showToast('Playing on ' + active.name);
+      return active.id;
+    }
     if (attempt < 3) await new Promise(r => setTimeout(r, 1500));
   }
   alert('No available Spotify device. Please try again, or open Spotify on your phone/computer.');
@@ -3489,7 +3516,10 @@ const lockAudioEnabled = (() => {
   try {
     const q = new URLSearchParams(location.search).get('lockscreen');
     if (q !== null) localStorage.setItem('lockscreenAudio', q);
-    return localStorage.getItem('lockscreenAudio') !== '0';
+    const setting = localStorage.getItem('lockscreenAudio');
+    if (setting !== null) return setting !== '0';
+    // Desktop Chrome does not need the iOS silent keep-alive track.
+    return !(/Macintosh/.test(navigator.userAgent) && /Chrome\//.test(navigator.userAgent));
   } catch (e) { return true; }
 })();
 let lockAudio = null;
